@@ -1,0 +1,10 @@
+{
+  "name": "sarmen-live-cam",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lightweight MJPEG relay for ESP32-CAM over 4G",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

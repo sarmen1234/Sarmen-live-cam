@@ -1,0 +1,8 @@
+version: 1
+type: web
+build:
+  framework: auto
+  install: npm install
+run:
+  command: npm start
+  port: 3000
