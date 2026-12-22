@@ -1,93 +1,152 @@
 const http = require("http");
-const fs = require("fs");
-const path = require("path");
+const url = require("url");
 
-const PORT = Number(process.env.PORT || 3000);
-const STREAM_KEY = process.env.STREAM_KEY || "change-this-key";
-const BOUNDARY = "sarmenframe";
+const PORT = process.env.PORT || 3000;
+const STREAM_KEY =
+  process.env.STREAM_KEY || "SARMEN_CAM_2026_PRIVATE_8472";
+
 let latestFrame = null;
-let frameNumber = 0;
-const viewers = new Set();
-
-const page = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SARMEN LIVE CAM</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#090909;color:#eee;font:16px Arial;text-align:center}
-header{padding:18px;color:#ff3030;font-weight:bold;letter-spacing:2px}
-main{max-width:900px;margin:auto;padding:12px}
-img{width:100%;height:auto;max-height:75vh;object-fit:contain;background:#171717;border:1px solid #333}
-small{display:block;color:#aaa;margin:12px}
-</style></head><body><header>SARMEN LIVE CAM</header><main>
-<img src="/stream.mjpg" alt="Live camera stream">
-<small id="status">Waiting for camera…</small></main>
-<script>setInterval(async()=>{try{let r=await fetch('/status');let j=await r.json();document.getElementById('status').textContent=j.online?'LIVE · frame '+j.frame:'Waiting for camera…'}catch(e){}},2000)</script>
-</body></html>`;
+let lastUpdate = 0;
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const parsed = url.parse(req.url, true);
+  const pathname = parsed.pathname;
 
-  if (req.method === "GET" && url.pathname === "/") {
-    res.writeHead(200, {"Content-Type":"text/html; charset=utf-8"});
-    return res.end(page);
-  }
+  // HOME PAGE
+  if (req.method === "GET" && pathname === "/") {
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8"
+    });
 
-  if (req.method === "GET" && url.pathname === "/status") {
-    res.writeHead(200, {"Content-Type":"application/json","Cache-Control":"no-store"});
-    return res.end(JSON.stringify({online: !!latestFrame, frame: frameNumber}));
-  }
-
-  if (req.method === "POST" && url.pathname === "/frame") {
-    if (url.searchParams.get("key") !== STREAM_KEY) {
-      res.writeHead(401); return res.end("Unauthorized");
+    return res.end(`<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SARMEN LIVE CAM</title>
+<style>
+body {
+  background:#080808;
+  color:#fff;
+  text-align:center;
+  font-family:Arial;
+  margin:0;
+}
+h2 { color:#e00000; margin-top:25px; }
+img {
+  width:95%;
+  max-width:900px;
+  margin-top:20px;
+  border:2px solid #e00000;
+}
+#status { color:#00ff66; margin:15px; }
+</style>
+</head>
+<body>
+<h2>SARMEN LIVE CAM</h2>
+<div id="status">CONNECTING...</div>
+<img id="cam" alt="Waiting for camera">
+<script>
+async function update() {
+  try {
+    const r = await fetch('/latest?t=' + Date.now());
+    if (r.ok) {
+      const b = await r.blob();
+      if (b.size > 0) {
+        const old = document.getElementById('cam').src;
+        document.getElementById('cam').src =
+          URL.createObjectURL(b);
+        if (old.startsWith('blob:')) URL.revokeObjectURL(old);
+        document.getElementById('status').innerText =
+          'CAMERA ONLINE';
+      }
+    } else {
+      document.getElementById('status').innerText =
+        'WAITING FOR CAMERA';
     }
+  } catch(e) {
+    document.getElementById('status').innerText =
+      'CONNECTION ERROR';
+  }
+}
+setInterval(update, 500);
+update();
+</script>
+</body>
+</html>`);
+  }
+
+  // RECEIVE JPEG FROM ESP32
+  if (req.method === "POST" && pathname === "/frame") {
+
+    if (parsed.query.key !== STREAM_KEY) {
+      res.writeHead(401);
+      return res.end("UNAUTHORIZED");
+    }
+
+    if (!req.headers["content-type"]?.includes("image/jpeg")) {
+      res.writeHead(415);
+      return res.end("JPEG REQUIRED");
+    }
+
     const chunks = [];
     let total = 0;
+    const MAX_SIZE = 2 * 1024 * 1024;
+
     req.on("data", chunk => {
       total += chunk.length;
-      if (total > 700000) {
-        res.writeHead(413); res.end("Frame too large"); req.destroy();
-      } else chunks.push(chunk);
+
+      if (total > MAX_SIZE) {
+        req.destroy();
+        return;
+      }
+
+      chunks.push(chunk);
     });
+
     req.on("end", () => {
-      const frame = Buffer.concat(chunks);
-      if (!frame.length || frame[0] !== 0xff || frame[1] !== 0xd8) {
-        res.writeHead(400); return res.end("Expected JPEG frame");
+      if (total === 0 || total > MAX_SIZE) {
+        res.writeHead(400);
+        return res.end("EMPTY OR INVALID FRAME");
       }
-      latestFrame = frame;
-      frameNumber++;
-      for (const viewer of viewers) {
-        if (!viewer.destroyed) {
-          viewer.write(`--${BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
-          viewer.write(frame);
-          viewer.write("\r\n");
-        }
-      }
-      res.writeHead(200, {"Content-Type":"text/plain"});
+
+      latestFrame = Buffer.concat(chunks);
+      lastUpdate = Date.now();
+
+      console.log("FRAME RECEIVED:", total, "bytes");
+
+      res.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Connection": "close"
+      });
+
       res.end("OK");
     });
+
     return;
   }
 
-  if (req.method === "GET" && url.pathname === "/stream.mjpg") {
-    res.writeHead(200, {
-      "Content-Type": `multipart/x-mixed-replace; boundary=${BOUNDARY}`,
-      "Cache-Control":"no-store, no-cache, must-revalidate, max-age=0",
-      "Connection":"keep-alive",
-      "Pragma":"no-cache"
-    });
-    viewers.add(res);
-    if (latestFrame) {
-      res.write(`--${BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${latestFrame.length}\r\n\r\n`);
-      res.write(latestFrame); res.write("\r\n");
+  // SHOW LATEST JPEG
+  if (req.method === "GET" && pathname === "/latest") {
+
+    if (!latestFrame) {
+      res.writeHead(404);
+      return res.end("NO FRAME");
     }
-    req.on("close", () => viewers.delete(res));
-    return;
+
+    res.writeHead(200, {
+      "Content-Type": "image/jpeg",
+      "Cache-Control": "no-store",
+      "Content-Length": latestFrame.length
+    });
+
+    return res.end(latestFrame);
   }
 
-  res.writeHead(404); res.end("Not found");
+  res.writeHead(404);
+  res.end("NOT FOUND");
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`SARMEN LIVE CAM listening on ${PORT}`);
+  console.log("SARMEN LIVE CAM ONLINE");
+  console.log("PORT:", PORT);
 });
