@@ -1,103 +1,59 @@
 
 const http = require("http");
 const url = require("url");
-const crypto = require("crypto");
 
 const PORT = process.env.PORT || 3000;
-const STREAM_KEY = process.env.STREAM_KEY;
-const WEB_USER = process.env.WEB_USER;
-const WEB_PASSWORD = process.env.WEB_PASSWORD;
+const STREAM_KEY =
+  process.env.STREAM_KEY || "SARMEN_CAM_2026_X9K7P2M8";
 
-if (!STREAM_KEY || !WEB_USER || !WEB_PASSWORD) {
-  console.error("ERROR: Set STREAM_KEY, WEB_USER and WEB_PASSWORD");
-  process.exit(1);
-}
+const MAX_SIZE = 8 * 1024 * 1024;
 
 let latestFrame = null;
-let lastUpdate = 0;
 let frameNumber = 0;
+let lastUpdate = 0;
 
-function safeEqual(a, b) {
-  const x = Buffer.from(String(a));
-  const y = Buffer.from(String(b));
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
-}
-
-function authorized(req) {
-  const header = req.headers.authorization || "";
-  if (!header.startsWith("Basic ")) return false;
-
-  let decoded;
-  try {
-    decoded = Buffer.from(header.slice(6), "base64").toString();
-  } catch {
-    return false;
-  }
-
-  const i = decoded.indexOf(":");
-  if (i < 0) return false;
-
-  return safeEqual(decoded.slice(0, i), WEB_USER) &&
-         safeEqual(decoded.slice(i + 1), WEB_PASSWORD);
-}
-
-function loginRequired(res) {
-  res.writeHead(401, {
-    "WWW-Authenticate": 'Basic realm="SARMEN CAMERA"',
-    "Cache-Control": "no-store"
-  });
-  res.end("LOGIN REQUIRED");
-}
+const viewers = new Set();
 
 const page = `<!DOCTYPE html>
 <html>
 <head>
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SARMEN CAMERA</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#080808;color:white;
-font-family:Arial;text-align:center}
+body{
+ margin:0;background:#080808;color:white;
+ font-family:Arial;text-align:center
+}
 h2{color:#e00000;margin:22px}
 #status{color:#00ff66;margin:15px}
-img{width:96%;max-width:1100px;
-border:2px solid #e00000;border-radius:8px}
-.info{color:#aaa;font-size:13px;margin:12px}
+img{
+ width:96%;max-width:1200px;
+ border:2px solid #e00000;border-radius:8px
+}
+.info{color:#aaa;margin:15px;font-size:13px}
 </style>
 </head>
 <body>
 <h2>SARMEN CAMERA</h2>
 <div id="status">CONNECTING...</div>
-<img id="cam" alt="Waiting for camera">
-<div class="info" id="info">Waiting for first image</div>
+<img id="camera" src="/stream.mjpg" alt="Camera">
+<div class="info" id="info">Waiting for camera...</div>
 <script>
-let busy=false;
-async function update(){
- if(busy)return;
- busy=true;
+async function check(){
  try{
-  const r=await fetch('/latest?t='+Date.now(),{cache:'no-store'});
-  if(r.ok){
-   const b=await r.blob();
-   if(b.size){
-    const img=document.getElementById('cam');
-    const old=img.src;
-    img.src=URL.createObjectURL(b);
-    if(old.startsWith('blob:'))URL.revokeObjectURL(old);
-    document.getElementById('status').innerText='CAMERA ONLINE';
-    document.getElementById('info').innerText=
-      'IMAGE: '+Math.round(b.size/1024)+' KB';
-   }
-  }else{
-   document.getElementById('status').innerText='WAITING FOR CAMERA';
-  }
+  const r=await fetch('/status',{cache:'no-store'});
+  const d=await r.json();
+  document.getElementById('status').innerText =
+   d.online ? 'CAMERA ONLINE' : 'WAITING FOR CAMERA';
+  document.getElementById('info').innerText =
+   'Frames: '+d.frames+' | '+d.size+' KB';
  }catch(e){
   document.getElementById('status').innerText='CONNECTION ERROR';
  }
- busy=false;
 }
-setInterval(update,500);
-update();
+setInterval(check,2000);
+check();
 </script>
 </body>
 </html>`;
@@ -106,9 +62,11 @@ const server = http.createServer((req, res) => {
   const parsed = url.parse(req.url, true);
   const path = parsed.pathname;
 
-  // CAMERA UPLOAD: protected by STREAM_KEY
+  // ESP32 CAMERA UPLOAD
   if (req.method === "POST" && path === "/frame") {
-    if (!safeEqual(parsed.query.key || "", STREAM_KEY)) {
+    const key = parsed.query.key || "";
+
+    if (key !== STREAM_KEY) {
       res.writeHead(401);
       return res.end("UNAUTHORIZED");
     }
@@ -118,23 +76,23 @@ const server = http.createServer((req, res) => {
       return res.end("JPEG REQUIRED");
     }
 
-    const MAX_SIZE = 8 * 1024 * 1024;
     let total = 0;
-    let tooLarge = false;
+    let rejected = false;
     const chunks = [];
 
     req.on("data", chunk => {
       total += chunk.length;
+
       if (total > MAX_SIZE) {
-        tooLarge = true;
+        rejected = true;
         chunks.length = 0;
-      } else if (!tooLarge) {
+      } else if (!rejected) {
         chunks.push(chunk);
       }
     });
 
     req.on("end", () => {
-      if (tooLarge) {
+      if (rejected) {
         res.writeHead(413);
         return res.end("FRAME TOO LARGE");
       }
@@ -146,18 +104,39 @@ const server = http.createServer((req, res) => {
 
       const frame = Buffer.concat(chunks);
 
-      if (frame[0] !== 0xFF || frame[1] !== 0xD8 ||
-          frame[frame.length - 2] !== 0xFF ||
-          frame[frame.length - 1] !== 0xD9) {
+      if (
+        frame[0] !== 0xFF ||
+        frame[1] !== 0xD8 ||
+        frame[frame.length - 2] !== 0xFF ||
+        frame[frame.length - 1] !== 0xD9
+      ) {
         res.writeHead(400);
-        return res.end("INVALID JPEG DATA");
+        return res.end("INVALID JPEG");
       }
 
       latestFrame = frame;
-      lastUpdate = Date.now();
       frameNumber++;
+      lastUpdate = Date.now();
 
-      console.log("FRAME", frameNumber, total, "bytes");
+      // Send newest frame to connected viewers
+      for (const viewer of viewers) {
+        try {
+          viewer.write(
+            "--frame\r\n" +
+            "Content-Type: image/jpeg\r\n" +
+            "Content-Length: " + frame.length + "\r\n\r\n"
+          );
+          viewer.write(frame);
+          viewer.write("\r\n");
+        } catch (e) {
+          viewers.delete(viewer);
+        }
+      }
+
+      console.log(
+        "FRAME:", frameNumber,
+        "SIZE:", total, "bytes"
+      );
 
       res.writeHead(200, {
         "Content-Type": "text/plain",
@@ -169,11 +148,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // All viewer routes require login
-  if (path === "/" || path === "/latest") {
-    if (!authorized(req)) return loginRequired(res);
-  }
-
+  // CAMERA VIEWER - NO USERNAME OR PASSWORD
   if (req.method === "GET" && path === "/") {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
@@ -182,21 +157,51 @@ const server = http.createServer((req, res) => {
     return res.end(page);
   }
 
-  if (req.method === "GET" && path === "/latest") {
-    if (!latestFrame) {
-      res.writeHead(404);
-      return res.end("NO FRAME RECEIVED");
-    }
-
+  // LIVE MJPEG STREAM
+  if (req.method === "GET" && path === "/stream.mjpg") {
     res.writeHead(200, {
-      "Content-Type": "image/jpeg",
+      "Content-Type": "multipart/x-mixed-replace; boundary=frame",
       "Cache-Control": "no-store",
-      "Content-Length": latestFrame.length,
-      "X-Frame-Number": String(frameNumber),
-      "X-Last-Update": String(lastUpdate)
+      "Connection": "keep-alive"
     });
 
-    return res.end(latestFrame);
+    viewers.add(res);
+
+    if (latestFrame) {
+      res.write(
+        "--frame\r\n" +
+        "Content-Type: image/jpeg\r\n" +
+        "Content-Length: " + latestFrame.length + "\r\n\r\n"
+      );
+      res.write(latestFrame);
+      res.write("\r\n");
+    }
+
+    req.on("close", () => {
+      viewers.delete(res);
+    });
+
+    return;
+  }
+
+  // STATUS
+  if (req.method === "GET" && path === "/status") {
+    const online = lastUpdate > 0 &&
+      Date.now() - lastUpdate < 15000;
+
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    });
+
+    return res.end(JSON.stringify({
+      online,
+      frames: frameNumber,
+      size: latestFrame
+        ? Math.round(latestFrame.length / 1024)
+        : 0,
+      lastUpdate
+    }));
   }
 
   res.writeHead(404);
@@ -204,6 +209,11 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
+  console.log("================================");
   console.log("SARMEN CAMERA SERVER ONLINE");
   console.log("PORT:", PORT);
+  console.log("VIEWER: /");
+  console.log("STREAM: /stream.mjpg");
+  console.log("UPLOAD: /frame");
+  console.log("================================");
 });
